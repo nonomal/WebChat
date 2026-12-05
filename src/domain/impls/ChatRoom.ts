@@ -1,168 +1,179 @@
-import type { Room } from '@rtco/client'
-
-import { ChatRoomExtern } from '@/domain/externs/ChatRoom'
-import { stringToHex } from '@/utils'
 import EventHub from '@resreq/event-hub'
-import type { RoomMessage } from '@/domain/ChatRoom'
-import { JSONR } from '@/utils'
-import Peer from './Peer'
+import { isInvalidMessageRecordError, type MessageStore } from '@/domain/MessageStore'
+import type {
+  ChatRoom as ChatRoomPort,
+  JoinRoomCommand,
+  SendMessageCommand,
+  SendReactionCommand,
+  SendTextCommand
+} from '@/domain/externs/ChatRoom'
+import type { WorldRoom as WorldRoomPort, WorldState } from '@/domain/externs/WorldRoom'
+import type { Readiness } from '@/domain/externs/Readiness'
+import { MESSAGE_RECORD_TYPE, NOTICE_TYPE, isChatMessageRecord, type SystemNoticeRecord } from '@/domain/Message'
+import type { Unsubscribe } from '@/domain/Subscription'
+import type { ChatMessage, ChatSession, ReactionMessage, TextMessage } from '@/protocol'
+import type { HostLocator, PageService, RuntimeEvent, RuntimeSession } from '@/runtime/core/Contract'
+import { stringToHex } from '@/utils'
+import { createRuntimeClient } from './Runtime'
 
-export interface Config {
-  peer: Peer
-  roomId: string
+export interface HistoryFeedbackEvent {
+  ownerId: string
+  type: 'loading' | 'dismiss'
 }
 
-class ChatRoom extends EventHub {
-  readonly peer: Peer
-  readonly roomId: string
-  readonly peerId: string
-  private room?: Room
+type SessionsEvent = Extract<RuntimeEvent, { type: 'sessions' }>
 
-  constructor(config: Config) {
-    super()
-    this.peer = config.peer
-    this.roomId = config.roomId
-    this.peerId = config.peer.id
-    this.joinRoom = this.joinRoom.bind(this)
-    this.sendMessage = this.sendMessage.bind(this)
-    this.onMessage = this.onMessage.bind(this)
-    this.onJoinRoom = this.onJoinRoom.bind(this)
-    this.onLeaveRoom = this.onLeaveRoom.bind(this)
-    this.leaveRoom = this.leaveRoom.bind(this)
-    this.onError = this.onError.bind(this)
+const toChatSession = ({ sessionId, user }: RuntimeSession): ChatSession => ({ sessionId, user })
+
+const selfJoinNotice = ({ user, joinedAt }: RuntimeSession): SystemNoticeRecord => {
+  const id = `notice:${stringToHex(`self:join:${user.id}:${joinedAt}`)}`
+  return {
+    type: MESSAGE_RECORD_TYPE.SYSTEM_NOTICE,
+    id,
+    notice: {
+      id,
+      hlc: { timestamp: joinedAt, counter: 0 },
+      type: NOTICE_TYPE.JOIN,
+      body: `"${user.name}" joined the chat`
+    },
+    user,
+    receivedAt: joinedAt
+  }
+}
+
+/**
+ * The page's side of the Runtime: implements the application ports on top of the Runtime
+ * service, and serves the Runtime's requests against this site's own message store.
+ */
+export const createRuntimePorts = (locator: HostLocator, messageStore: MessageStore) => {
+  const hub = new EventHub()
+  /** Handed back on every join so a restarted host continues the same presence. */
+  let presence: { presenceId: string; joinedAt: number } | null = null
+  /** Remote sessions of the last projection; null means the next one is only a baseline. */
+  let applied: RuntimeSession[] | null = null
+  let loading: string[] = []
+  let world: WorldState = []
+
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- normalization of an arbitrary thrown value
+  const emitError = (error: unknown) => hub.emit('error', error instanceof Error ? error : new Error(String(error)))
+  const subscribe =
+    <Value>(event: string) =>
+    (listener: (value: Value) => void): Unsubscribe => {
+      hub.on(event, listener)
+      return () => hub.off(event, listener)
+    }
+
+  const applySessions = ({ local, remote }: SessionsEvent) => {
+    const previous = applied
+    applied = remote
+    hub.emit('sessions', [local, ...remote].map(toChatSession))
+    if (previous === null) return
+    // The local user counts as one presence of its own id, so its other tabs raise no notice.
+    const count = (list: RuntimeSession[], userId: string) =>
+      list.filter((session) => session.user.id === userId).length + (local.user.id === userId ? 1 : 0)
+    new Set([...previous, ...remote].map((session) => session.user.id)).forEach((userId) => {
+      const before = count(previous, userId)
+      const after = count(remote, userId)
+      if (before === 0 && after > 0) {
+        const joined = remote.find((session) => session.user.id === userId)!
+        // Users who were already here when we joined never produce a join notice.
+        if (joined.joinedAt > local.joinedAt) hub.emit('join', toChatSession(joined))
+      } else if (before > 0 && after === 0) {
+        hub.emit('leave', toChatSession(previous.find((session) => session.user.id === userId)!))
+      }
+    })
   }
 
-  joinRoom() {
-    try {
-      if (this.room) {
-        this.room = this.peer.join(this.roomId)
-      } else {
-        if (this.peer.state === 'ready') {
-          this.room = this.peer.join(this.roomId)
-          this.emit('action')
-        } else {
-          this.peer!.on('open', () => {
-            this.room = this.peer.join(this.roomId)
-            this.emit('action')
-          })
+  const applyLoading = (syncIds: string[]) => {
+    const emit = (ownerId: string, type: HistoryFeedbackEvent['type']) =>
+      hub.emit('historyFeedback', { ownerId, type } satisfies HistoryFeedbackEvent)
+    syncIds.filter((id) => !loading.includes(id)).forEach((id) => emit(id, 'loading'))
+    loading.filter((id) => !syncIds.includes(id)).forEach((id) => emit(id, 'dismiss'))
+    loading = syncIds
+  }
+
+  const service: PageService = {
+    persist: async (records, live) => {
+      let inserted = 0
+      for (const record of records) {
+        try {
+          if (!(await messageStore.insert(record)).inserted) continue
+          inserted += 1
+          if (live) hub.emit('message', record.message)
+        } catch (error) {
+          if (!isInvalidMessageRecordError(error)) throw error
+          emitError(error)
         }
       }
-    } catch (error) {
-      this.emit('error', error)
+      return inserted
+    },
+    readHistory: async (cutoff) => {
+      const records = await messageStore.query({ type: MESSAGE_RECORD_TYPE.CHAT_MESSAGE })
+      return records.filter(isChatMessageRecord).filter((record) => record.message.hlc.timestamp >= cutoff)
+    },
+    publish: async (event) => {
+      if (event.type === 'sessions') applySessions(event)
+      else if (event.type === 'history') applyLoading(event.syncIds)
+      else if (event.type === 'error') emitError(new Error(event.message))
+      else {
+        world = event.sites
+        hub.emit('world', world)
+      }
     }
-    return this
   }
 
-  sendMessage(message: RoomMessage, id?: string | string[]) {
-    try {
-      if (!this.room) {
-        this.once('action', async () => {
-          if (!this.room) {
-            throw new Error('Room not joined')
-          } else {
-            this.room.send(JSONR.stringify(message)!, id)
-          }
-        })
-      } else {
-        this.room.send(JSONR.stringify(message)!, id)
-      }
-    } catch (error) {
-      this.emit('error', error)
+  const client = createRuntimeClient({
+    locator,
+    service,
+    onDisconnect: () => {
+      applied = null
+      applyLoading([])
     }
-    return this
+  })
+
+  async function sendMessage(command: SendTextCommand): Promise<TextMessage>
+  async function sendMessage(command: SendReactionCommand): Promise<ReactionMessage>
+  async function sendMessage(command: SendMessageCommand): Promise<ChatMessage>
+  async function sendMessage(command: SendMessageCommand): Promise<ChatMessage> {
+    const record = await (await client.runtime()).send(command)
+    // Text returns as soon as it is on its way; a reaction is visible only once stored.
+    if (command.type === 'text') void messageStore.insert(record).catch(emitError)
+    else await messageStore.insert(record)
+    return record.message
   }
 
-  onMessage(callback: (message: RoomMessage) => void) {
-    try {
-      if (!this.room) {
-        this.once('action', async () => {
-          if (!this.room) {
-            throw new Error('Room not joined')
-          } else {
-            this.room.on('message', (message) => callback(JSONR.parse(message) as RoomMessage))
-          }
-        })
-      } else {
-        this.room.on('message', (message) => callback(JSONR.parse(message) as RoomMessage))
-      }
-    } catch (error) {
-      this.emit('error', error)
-    }
-    return this
+  const chatRoom: ChatRoomPort = {
+    joinRoom: async (command: JoinRoomCommand) => {
+      const runtime = await client.runtime()
+      const session = await runtime.join(presence ? { ...command, resume: presence } : command)
+      presence = { presenceId: session.presenceId, joinedAt: session.joinedAt }
+      // The id is derived from the presence, so every tab and every replay writes the same row.
+      await messageStore.insert(selfJoinNotice(session))
+    },
+    /** The application only "leaves" to rebuild its connections; a real leave is closing the page. */
+    leaveRoom: async () => (await client.runtime()).reconnect(),
+    sendMessage,
+    onMessage: subscribe<ChatMessage>('message'),
+    onJoinRoom: subscribe<ChatSession>('join'),
+    onLeaveRoom: subscribe<ChatSession>('leave'),
+    onSessions: subscribe<readonly ChatSession[]>('sessions'),
+    onError: subscribe<Error>('error')
   }
 
-  onJoinRoom(callback: (id: string) => void) {
-    try {
-      if (!this.room) {
-        this.once('action', async () => {
-          if (!this.room) {
-            throw new Error('Room not joined')
-          } else {
-            this.room.on('join', (id) => callback(id))
-          }
-        })
-      } else {
-        this.room.on('join', (id) => callback(id))
-      }
-    } catch (error) {
-      this.emit('error', error)
-    }
-    return this
+  const worldRoom: WorldRoomPort = {
+    getState: async () => world,
+    onState: subscribe<WorldState>('world'),
+    onError: () => () => {}
   }
 
-  onLeaveRoom(callback: (id: string) => void) {
-    try {
-      if (!this.room) {
-        this.once('action', async () => {
-          if (!this.room) {
-            throw new Error('Room not joined')
-          } else {
-            this.room.on('leave', (id) => callback(id))
-          }
-        })
-      } else {
-        this.room.on('leave', (id) => callback(id))
-      }
-    } catch (error) {
-      this.emit('error', error)
-    }
-    return this
-  }
+  const readiness: Readiness = { onState: client.onState }
 
-  leaveRoom() {
-    try {
-      if (!this.room) {
-        this.once('action', async () => {
-          if (!this.room) {
-            throw new Error('Room not joined')
-          } else {
-            this.room.leave()
-            this.room = undefined
-          }
-        })
-      } else {
-        this.room.leave()
-        this.room = undefined
-      }
-    } catch (error) {
-      this.emit('error', error)
-    }
-    return this
-  }
-  onError(callback: (error: Error) => void) {
-    this.peer?.on('error', (error) => callback(error))
-    this.on('error', (error: Error) => callback(error))
-    return this
+  return {
+    chatRoom,
+    worldRoom,
+    readiness,
+    onHistoryFeedback: subscribe<HistoryFeedbackEvent>('historyFeedback'),
+    start: client.start,
+    stop: client.stop
   }
 }
-
-const hostRoomId = stringToHex(document.location.host)
-
-const chatRoom = new ChatRoom({ roomId: hostRoomId, peer: Peer.createInstance() })
-
-export const ChatRoomImpl = ChatRoomExtern.impl(chatRoom)
-
-// https://github.com/w3c/webextensions/issues/72
-// https://issues.chromium.org/issues/40251342
-// https://github.com/w3c/webrtc-extensions/issues/77
-// https://github.com/aklinker1/webext-core/pull/70

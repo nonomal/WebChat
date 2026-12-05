@@ -1,9 +1,8 @@
 import { Remesh } from 'remesh'
 import { NotificationExtern } from './externs/Notification'
-import type { TextMessage } from '@/domain/ChatRoom'
 import ChatRoomDomain from '@/domain/ChatRoom'
 import UserInfoDomain from './UserInfo'
-import { map, merge } from 'rxjs'
+import { mergeMap } from 'rxjs'
 
 const NotificationDomain = Remesh.domain({
   name: 'NotificationDomain',
@@ -12,85 +11,25 @@ const NotificationDomain = Remesh.domain({
     const userInfoDomain = domain.getDomain(UserInfoDomain())
     const chatRoomDomain = domain.getDomain(ChatRoomDomain())
 
-    const NotificationEnabledState = domain.state<boolean>({
-      name: 'Notification.EnabledState',
-      default: false
-    })
-
-    const IsEnabledQuery = domain.query({
-      name: 'Notification.IsOpenQuery',
-      impl: ({ get }) => {
-        return get(NotificationEnabledState())
-      }
-    })
-
-    const EnableCommand = domain.command({
-      name: 'Notification.EnableCommand',
-      impl: () => {
-        return NotificationEnabledState().new(true)
-      }
-    })
-
-    const DisableCommand = domain.command({
-      name: 'Notification.DisableCommand',
-      impl: () => {
-        return NotificationEnabledState().new(false)
-      }
-    })
-
-    const PushCommand = domain.command({
-      name: 'Notification.PushCommand',
-      impl: (_, message: TextMessage) => {
-        notificationExtern.push(message)
-        return [PushEvent(message)]
-      }
-    })
-
-    const PushEvent = domain.event<TextMessage>({
-      name: 'Notification.PushEvent'
-    })
-
-    const ClearEvent = domain.event<string>({
-      name: 'Notification.ClearEvent'
-    })
-
-    domain.effect({
-      name: 'Notification.OnUserInfoEffect',
-      impl: ({ fromEvent }) => {
-        const onUserInfo$ = fromEvent(userInfoDomain.event.UpdateUserInfoEvent)
-        return onUserInfo$.pipe(
-          map((userInfo) => {
-            return userInfo?.notificationEnabled ? EnableCommand() : DisableCommand()
-          })
-        )
-      }
-    })
-
     domain.effect({
       name: 'Notification.OnRoomMessageEffect',
       impl: ({ fromEvent, get }) => {
-        const onTextMessage$ = fromEvent(chatRoomDomain.event.OnTextMessageEvent)
-        const onMessage$ = merge(onTextMessage$).pipe(
-          map((message) => {
-            const notificationEnabled = get(IsEnabledQuery())
-            if (notificationEnabled) {
-              // Compatible with old versions, without the atUsers field
-              if (message.atUsers) {
-                const userInfo = get(userInfoDomain.query.UserInfoQuery())
-                const hasAtSelf = message.atUsers.find((user) => user.userId === userInfo?.id)
-                if (userInfo?.notificationType === 'all') {
-                  return PushCommand(message)
-                }
-                if (userInfo?.notificationType === 'at' && hasAtSelf) {
-                  return PushCommand(message)
-                }
-                return null
-              } else {
-                return PushCommand(message)
-              }
-            } else {
+        // The ChatRoom callback runs only in the tab whose atomic insert won.
+        const onMessage$ = fromEvent(chatRoomDomain.event.OnTextMessageEvent).pipe(
+          mergeMap(async (message) => {
+            const userInfo = get(userInfoDomain.query.UserInfoQuery())
+            if (!userInfo?.notificationEnabled || message.author.id === userInfo.id) {
               return null
             }
+
+            if (userInfo.notificationType === 'at' && !message.mentions.some((user) => user.id === userInfo.id)) {
+              return null
+            }
+
+            await notificationExtern.push(message).catch((error) => {
+              console.error('[webchat] could not show a notification:', error)
+            })
+            return null
           })
         )
 
@@ -98,20 +37,7 @@ const NotificationDomain = Remesh.domain({
       }
     })
 
-    return {
-      query: {
-        IsEnabledQuery
-      },
-      command: {
-        EnableCommand,
-        DisableCommand,
-        PushCommand
-      },
-      event: {
-        PushEvent,
-        ClearEvent
-      }
-    }
+    return {}
   }
 })
 

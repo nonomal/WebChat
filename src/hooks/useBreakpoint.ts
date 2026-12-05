@@ -3,8 +3,8 @@ import { BREAKPOINTS } from '@/constants/config'
 
 const _useBreakpoint = createBreakpoint(BREAKPOINTS)
 
-// eslint-disable-next-line @eslint-react/no-unnecessary-use-prefix
 const useBreakpoint = () => {
+  // SAFETY: createBreakpoint(BREAKPOINTS) only returns one of the configured BREAKPOINTS keys.
   const breakpoint = _useBreakpoint() as keyof typeof BREAKPOINTS
 
   return {

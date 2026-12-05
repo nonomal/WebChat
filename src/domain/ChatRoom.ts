@@ -1,812 +1,610 @@
 import { Remesh } from 'remesh'
-import { map, merge, of, EMPTY, mergeMap, fromEventPattern, bufferTime, filter } from 'rxjs'
-import type { AtUser, NormalMessage } from './MessageList'
-import { type MessageUser } from './MessageList'
-import { ChatRoomExtern } from '@/domain/externs/ChatRoom'
-import MessageListDomain, { MessageType } from '@/domain/MessageList'
+import { concatMap, filter, fromEventPattern, map, mergeMap, startWith, take, timer } from 'rxjs'
+import {
+  ChatRoomExtern,
+  type JoinRoomCommand as JoinRoomInput,
+  type SendReactionCommand as SendReactionInput
+} from '@/domain/externs/ChatRoom'
+import MessageListDomain from '@/domain/MessageList'
+import MessageInputDomain from '@/domain/MessageInput'
+import ReadinessDomain from '@/domain/Readiness'
 import UserInfoDomain from '@/domain/UserInfo'
-import { desert, getTextByteSize, upsert } from '@/utils'
-import { nanoid } from 'nanoid'
 import StatusModule from '@/domain/modules/Status'
-import { SYNC_HISTORY_MAX_DAYS, WEB_RTC_MAX_MESSAGE_SIZE } from '@/constants/config'
-import * as v from 'valibot'
+import { MESSAGE_TYPE, REACTION_TYPE, type ChatMessage, type MentionedUser } from '@/protocol/ChatRoom'
+import type { ChatUser } from '@/protocol/Session'
+import type { ChatSession } from '@/protocol/Session'
+import { MESSAGE_RECORD_TYPE, NOTICE_TYPE, type SystemNoticeRecord, type TextMessageRecord } from '@/domain/Message'
+import { projectTextRecord } from '@/domain/MessageProjection'
+import { getSiteMeta, stringToHex } from '@/utils'
 
-export { MessageType }
-
-export enum SendType {
-  Like = 'Like',
-  Hate = 'Hate',
-  Text = 'Text',
-  SyncUser = 'SyncUser',
-  SyncHistory = 'SyncHistory'
+const noticeRecord = (type: 'join' | 'leave', session: ChatSession): SystemNoticeRecord => {
+  const occurredAt = Date.now()
+  const id = `notice:${stringToHex(`${type}:${session.sessionId}`)}`
+  return {
+    type: MESSAGE_RECORD_TYPE.SYSTEM_NOTICE,
+    id,
+    notice: {
+      id,
+      hlc: { timestamp: occurredAt, counter: 0 },
+      type,
+      body: `"${session.user.name}" ${type === NOTICE_TYPE.JOIN ? 'joined' : 'left'} the chat`
+    },
+    user: session.user,
+    receivedAt: occurredAt
+  }
 }
 
-export interface SyncUserMessage extends MessageUser {
-  type: SendType.SyncUser
-  id: string
-  peerId: string
-  joinTime: number
-  sendTime: number
-  lastMessageTime: number
+const uniqueUsers = (sessions: readonly ChatSession[]) => {
+  const users = new Map(sessions.map((session) => [session.user.id, session.user]))
+  return [...users.values()]
 }
 
-export interface SyncHistoryMessage extends MessageUser {
-  type: SendType.SyncHistory
-  sendTime: number
-  id: string
-  messages: NormalMessage[]
+type ReconnectRequest = {
+  id: number
+  intervalSettled: boolean
+  outcome: { error?: Error } | null
 }
 
-export interface LikeMessage extends MessageUser {
-  type: SendType.Like
-  sendTime: number
-  id: string
+const RECONNECT_FEEDBACK_MINIMUM_MS = 300
+/** How many times an automatic re-join retries after a host restart before it gives up. */
+const AUTOMATIC_JOIN_ATTEMPTS = 5
+const AUTOMATIC_JOIN_RETRY_MS = 2000
+
+type ReconnectOperation = {
+  id: number
+  input: JoinRoomInput
+  mode: 'retry' | 'reconnect'
 }
 
-export interface HateMessage extends MessageUser {
-  type: SendType.Hate
-  sendTime: number
-  id: string
+type ConnectionOperation = {
+  id: number
+  input: JoinRoomInput
+  mode: 'join' | 'automatic'
+  /** 1-based; only automatic re-joins retry. */
+  attempt?: number
 }
 
-export interface TextMessage extends MessageUser {
-  type: SendType.Text
-  id: string
-  body: string
-  sendTime: number
-  atUsers: AtUser[]
-}
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- normalization of an arbitrary thrown value
+const normalizeError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)))
 
-export type RoomMessage = SyncUserMessage | SyncHistoryMessage | LikeMessage | HateMessage | TextMessage
-
-export type RoomUser = MessageUser & { peerIds: string[]; joinTime: number }
-
-const MessageUserSchema = {
-  userId: v.string(),
-  username: v.string(),
-  userAvatar: v.string()
-}
-
-const AtUserSchema = {
-  positions: v.array(v.tuple([v.number(), v.number()])),
-  ...MessageUserSchema
-}
-
-const NormalMessageSchema = {
-  id: v.string(),
-  type: v.literal(MessageType.Normal),
-  body: v.string(),
-  sendTime: v.number(),
-  receiveTime: v.number(),
-  likeUsers: v.array(v.object(MessageUserSchema)),
-  hateUsers: v.array(v.object(MessageUserSchema)),
-  atUsers: v.array(v.object(AtUserSchema)),
-  ...MessageUserSchema
-}
-
-const RoomMessageSchema = v.union([
-  v.object({
-    type: v.literal(SendType.Text),
-    id: v.string(),
-    body: v.string(),
-    sendTime: v.number(),
-    atUsers: v.array(v.object(AtUserSchema)),
-    ...MessageUserSchema
-  }),
-  v.object({
-    type: v.literal(SendType.Like),
-    id: v.string(),
-    sendTime: v.number(),
-    ...MessageUserSchema
-  }),
-  v.object({
-    type: v.literal(SendType.Hate),
-    id: v.string(),
-    sendTime: v.number(),
-    ...MessageUserSchema
-  }),
-  v.object({
-    type: v.literal(SendType.SyncUser),
-    id: v.string(),
-    peerId: v.string(),
-    joinTime: v.number(),
-    sendTime: v.number(),
-    lastMessageTime: v.number(),
-    ...MessageUserSchema
-  }),
-  v.object({
-    type: v.literal(SendType.SyncHistory),
-    id: v.string(),
-    sendTime: v.number(),
-    messages: v.array(v.object(NormalMessageSchema)),
-    ...MessageUserSchema
-  })
-])
-
-// Check if the message conforms to the format
-const checkMessageFormat = (message: v.InferInput<typeof RoomMessageSchema>) =>
-  v.safeParse(RoomMessageSchema, message).success
+/** The call was cut off by the page or its host connection going away; never shown as an error. */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- classification of an arbitrary thrown value
+const isCancelled = (error: unknown) => error instanceof DOMException && error.name === 'AbortError'
 
 const ChatRoomDomain = Remesh.domain({
   name: 'ChatRoomDomain',
   impl: (domain) => {
+    const chatRoom = domain.getExtern(ChatRoomExtern)
     const messageListDomain = domain.getDomain(MessageListDomain())
+    const messageInputDomain = domain.getDomain(MessageInputDomain())
+    const readinessDomain = domain.getDomain(ReadinessDomain())
     const userInfoDomain = domain.getDomain(UserInfoDomain())
-    const chatRoomExtern = domain.getExtern(ChatRoomExtern)
+    const JoinStatus = StatusModule(domain, { name: 'Room.JoinStatusModule' })
 
-    const PeerIdState = domain.state<string>({
-      name: 'Room.PeerIdState',
-      default: chatRoomExtern.peerId
+    const SessionsState = domain.state<readonly ChatSession[]>({ name: 'Room.SessionsState', default: [] })
+    const JoinInputState = domain.state<JoinRoomInput | null>({ name: 'Room.JoinInputState', default: null })
+    const ConnectionSequenceState = domain.state({ name: 'Room.ConnectionSequenceState', default: 0 })
+    const ReconnectSequenceState = domain.state({ name: 'Room.ReconnectSequenceState', default: 0 })
+    const ConnectionRequestState = domain.state<{ id: number } | null>({
+      name: 'Room.ConnectionRequestState',
+      default: null
     })
-
-    const PeerIdQuery = domain.query({
-      name: 'Room.PeerIdQuery',
-      impl: ({ get }) => {
-        return get(PeerIdState())
-      }
-    })
-
-    const JoinStatusModule = StatusModule(domain, {
-      name: 'Room.JoinStatusModule'
-    })
-
-    const UserListState = domain.state<RoomUser[]>({
-      name: 'Room.UserListState',
-      default: []
+    const ReconnectRequestState = domain.state<ReconnectRequest | null>({
+      name: 'Room.ReconnectRequestState',
+      default: null
     })
 
     const UserListQuery = domain.query({
       name: 'Room.UserListQuery',
-      impl: ({ get }) => {
-        return get(UserListState())
-      }
+      impl: ({ get }) => uniqueUsers(get(SessionsState()))
+    })
+    const JoinIsFinishedQuery = JoinStatus.query.IsFinishedQuery
+    const ReconnectRequestQuery = domain.query({
+      name: 'Room.ReconnectRequestQuery',
+      impl: ({ get }) => get(ReconnectRequestState())
+    })
+    const ReconnectIsLoadingQuery = domain.query({
+      name: 'Room.ReconnectIsLoadingQuery',
+      impl: ({ get }) => get(ReconnectRequestQuery()) !== null
+    })
+    const ConnectionOperationIsLoadingQuery = domain.query({
+      name: 'Room.ConnectionOperationIsLoadingQuery',
+      impl: ({ get }) => get(ConnectionRequestState()) !== null
+    })
+    const ConnectionIsLoadingQuery = domain.query({
+      name: 'Room.ConnectionIsLoadingQuery',
+      impl: ({ get }) =>
+        get(ConnectionOperationIsLoadingQuery()) ||
+        get(ReconnectIsLoadingQuery()) ||
+        get(readinessDomain.query.StateQuery()) === 'connecting'
+    })
+    const SendIsReadyQuery = domain.query({
+      name: 'Room.SendIsReadyQuery',
+      impl: ({ get }) =>
+        get(readinessDomain.query.StateQuery()) === 'ready' &&
+        !get(ConnectionOperationIsLoadingQuery()) &&
+        !get(ReconnectIsLoadingQuery())
+    })
+    // Single shared submit truth for both the UI handoff and the domain command gate: the local
+    // Room generation has committed its join, the runtime is ready, and no connection or reconnect
+    // operation is loading. Peers, WebRTC handshake, and History are deliberately not part of it.
+    const CanSubmitTextQuery = domain.query({
+      name: 'Room.CanSubmitTextQuery',
+      impl: ({ get }) => get(JoinIsFinishedQuery()) && get(SendIsReadyQuery())
+    })
+    const ReconnectAvailableQuery = domain.query({
+      name: 'Room.ReconnectAvailableQuery',
+      impl: ({ get }) => get(userInfoDomain.query.UserInfoQuery()) !== null && !get(ConnectionIsLoadingQuery())
     })
 
-    const SelfUserQuery = domain.query({
-      name: 'Room.SelfUserQuery',
-      impl: ({ get }) => {
-        return get(UserListQuery()).find((user) => user.peerIds.includes(chatRoomExtern.peerId))!
-      }
-    })
-
-    const LastMessageTimeQuery = domain.query({
-      name: 'Room.LastMessageTimeQuery',
-      impl: ({ get }) => {
-        return (
-          get(messageListDomain.query.ListQuery())
-            .filter((message) => message.type === MessageType.Normal)
-            .toSorted((a, b) => b.sendTime - a.sendTime)[0]?.sendTime ?? new Date(1970, 1, 1).getTime()
-        )
-      }
-    })
-
-    const JoinIsFinishedQuery = JoinStatusModule.query.IsFinishedQuery
-
-    /**
-     * Handle join/leave message deduplication
-     * If the previous message is a join/leave message from the same user,
-     * delete it and create a new one to avoid message spam
-     */
-    const HandleJoinLeaveMessageCommand = domain.command({
-      name: 'Room.HandleJoinLeaveMessageCommand',
-      impl: (
-        { get },
-        payload: { userId: string; username: string; userAvatar: string; messageType: 'join' | 'leave' }
-      ) => {
-        const { userId, username, userAvatar, messageType } = payload
-        const now = Date.now()
-        const messageBody = messageType === 'join' ? `"${username}" joined the chat` : `"${username}" left the chat`
-
-        // Find user's most recent join/leave message
-        const messageList = get(messageListDomain.query.ListQuery())
-        const userPromptMessages = messageList
-          .filter((msg) => msg.type === MessageType.Prompt && msg.userId === userId)
-          .toSorted((a, b) => b.sendTime - a.sendTime)
-
-        const lastMessage = userPromptMessages[0]
-
-        // If the previous message is from the same user, delete it
-        if (lastMessage) {
-          return [
-            messageListDomain.command.DeleteItemCommand(lastMessage.id),
-            messageListDomain.command.CreateItemCommand({
-              id: nanoid(),
-              userId,
-              username,
-              userAvatar,
-              body: messageBody,
-              type: MessageType.Prompt,
-              sendTime: now,
-              receiveTime: now
-            })
-          ]
+    const ApplySessionsCommand = domain.command({
+      name: 'Room.ApplySessionsCommand',
+      impl: ({ get }, sessions: readonly ChatSession[]) => {
+        const next = SessionsState().new(sessions)
+        // One current-generation commit terminal: when the domain commits after the original
+        // public attempt already reported its exact failure, the retained join input completes the
+        // page join instead of leaving it logically unjoined. The synthesized completion yields to
+        // both request owners: a live connection or reconnect/retry request keeps its own terminal.
+        if (get(JoinIsFinishedQuery()) || get(ConnectionRequestState()) || get(ReconnectRequestState())) {
+          return next
         }
+        const input = get(JoinInputState())
+        if (!input) return next
+        if (!sessions.some((session) => session.user.id === input.user.id)) return next
+        return [next, CompleteJoinCommand(input)]
+      }
+    })
 
-        // Create new message (first message from this user)
-        return messageListDomain.command.CreateItemCommand({
-          id: nanoid(),
-          userId,
-          username,
-          userAvatar,
-          body: messageBody,
-          type: MessageType.Prompt,
-          sendTime: now,
-          receiveTime: now
-        })
+    const ConnectionRequestedEvent = domain.event<ConnectionOperation>({ name: 'Room.ConnectionRequestedEvent' })
+    const AutomaticJoinFailedEvent = domain.event<ConnectionOperation>({ name: 'Room.AutomaticJoinFailedEvent' })
+    const StartConnectionCommand = domain.command({
+      name: 'Room.StartConnectionCommand',
+      impl: ({ get }, operation: Omit<ConnectionOperation, 'id'>) => {
+        const id = get(ConnectionSequenceState()) + 1
+        return [
+          ConnectionSequenceState().new(id),
+          ConnectionRequestState().new({ id }),
+          ...(operation.mode === 'join' ? [RetainJoinInputCommand(operation.input)] : []),
+          ConnectionRequestedEvent({ id, ...operation })
+        ]
       }
     })
 
     const JoinRoomCommand = domain.command({
       name: 'Room.JoinRoomCommand',
       impl: ({ get }) => {
-        const { id: userId, name: username, avatar: userAvatar } = get(userInfoDomain.query.UserInfoQuery())!
+        if (!get(JoinStatus.query.IsInitialQuery())) return null
+        const user = get(userInfoDomain.query.UserInfoQuery())
+        if (!user) return OnErrorEvent(new Error('User identity is unavailable'))
+        // Application-to-protocol boundary: the broader UserInfo model is explicitly mapped to
+        // the schema-owned ChatUser shape here; downstream consumers pass it through unchanged.
+        const wireUser: ChatUser = { id: user.id, name: user.name, avatar: user.avatar }
         return [
-          UpdateUserListCommand({
-            type: 'create',
-            user: { peerId: chatRoomExtern.peerId, joinTime: Date.now(), userId, username, userAvatar }
-          }),
-          HandleJoinLeaveMessageCommand({ userId, username, userAvatar, messageType: 'join' }),
-          JoinStatusModule.command.SetFinishedCommand(),
-          JoinRoomEvent(chatRoomExtern.roomId),
-          SelfJoinRoomEvent(chatRoomExtern.roomId)
+          JoinStatus.command.SetLoadingCommand(),
+          StartConnectionCommand({ input: { user: wireUser, site: getSiteMeta() }, mode: 'join' })
         ]
       }
     })
 
-    JoinRoomCommand.after(() => {
-      chatRoomExtern.joinRoom()
-      return null
+    const SendTextRequestedEvent = domain.event<{ body: string; mentions: MentionedUser[] }>({
+      name: 'Room.SendTextRequestedEvent'
     })
-
-    const LeaveRoomCommand = domain.command({
-      name: 'Room.LeaveRoomCommand',
-      impl: ({ get }) => {
-        const { id: userId, name: username, avatar: userAvatar } = get(userInfoDomain.query.UserInfoQuery())!
-        return [
-          HandleJoinLeaveMessageCommand({ userId, username, userAvatar, messageType: 'leave' }),
-          UpdateUserListCommand({
-            type: 'delete',
-            user: { peerId: chatRoomExtern.peerId, joinTime: Date.now(), userId, username, userAvatar }
-          }),
-          JoinStatusModule.command.SetInitialCommand(),
-          LeaveRoomEvent(chatRoomExtern.roomId),
-          SelfLeaveRoomEvent(chatRoomExtern.roomId)
-        ]
-      }
-    })
-
-    LeaveRoomCommand.after(() => {
-      chatRoomExtern.leaveRoom()
-      return null
-    })
-
     const SendTextMessageCommand = domain.command({
       name: 'Room.SendTextMessageCommand',
-      impl: ({ get }, message: string | { body: string; atUsers: AtUser[] }) => {
-        const self = get(SelfUserQuery())
+      // Step-4 gate: a TEXT is only submitted after the local Room generation has finished its
+      // join and the runtime is ready with no connection/reconnect loading. Before that the
+      // command is a strict no-op: zero runtime command/request/allocation/validation/
+      // projection/persistence, and the user's draft is left untouched. Recovery never re-runs
+      // it; the user must submit again explicitly.
+      impl: ({ get }, message: string | { body: string; mentions: MentionedUser[] }) =>
+        get(CanSubmitTextQuery())
+          ? // oxlint-disable-next-line anti-slop/no-runtime-typeof -- discrimination of the typed string-or-payload union
+            SendTextRequestedEvent(typeof message === 'string' ? { body: message, mentions: [] } : message)
+          : null
+    })
 
-        const textMessage: TextMessage = {
-          ...self,
-          id: nanoid(),
-          type: SendType.Text,
-          sendTime: Date.now(),
-          body: typeof message === 'string' ? message : message.body,
-          atUsers: typeof message === 'string' ? [] : message.atUsers
-        }
+    const SendReactionRequestedEvent = domain.event<{ messageId: string; reaction: 'like' | 'hate' }>({
+      name: 'Room.SendReactionRequestedEvent'
+    })
+    const SendReactionCommand = domain.command({
+      name: 'Room.SendReactionCommand',
+      impl: (_, payload: { messageId: string; reaction: 'like' | 'hate' }) => SendReactionRequestedEvent(payload)
+    })
 
-        const listMessage: NormalMessage = {
-          ...textMessage,
-          type: MessageType.Normal,
-          receiveTime: Date.now(),
-          likeUsers: [],
-          hateUsers: [],
-          atUsers: typeof message === 'string' ? [] : message.atUsers
-        }
+    const ReconnectRequestedEvent = domain.event<ReconnectOperation>({ name: 'Room.ReconnectRequestedEvent' })
+    const ReconnectStartedEvent = domain.event<number>({ name: 'Room.ReconnectStartedEvent' })
+    const ReconnectFinishedEvent = domain.event<{ id: number; error?: Error }>({
+      name: 'Room.ReconnectFinishedEvent'
+    })
 
-        chatRoomExtern.sendMessage(textMessage)
-        return [messageListDomain.command.CreateItemCommand(listMessage), SendTextMessageEvent(textMessage)]
+    const settleReconnectRequest = (request: ReconnectRequest) => {
+      if (!request.intervalSettled || request.outcome === null) {
+        return ReconnectRequestState().new(request)
+      }
+      return [ReconnectRequestState().new(null), ReconnectFinishedEvent({ id: request.id, ...request.outcome })]
+    }
+
+    const ReconnectCommand = domain.command({
+      name: 'Room.ReconnectCommand',
+      impl: ({ get }) => {
+        if (!get(ReconnectAvailableQuery())) return null
+        const joined = get(JoinIsFinishedQuery())
+        const user = get(userInfoDomain.query.UserInfoQuery())!
+        const wireUser: ChatUser = { id: user.id, name: user.name, avatar: user.avatar }
+        const input = joined ? get(JoinInputState())! : { user: wireUser, site: getSiteMeta() }
+        const id = get(ReconnectSequenceState()) + 1
+        return [
+          ReconnectSequenceState().new(id),
+          ReconnectRequestState().new({
+            id,
+            intervalSettled: false,
+            outcome: null
+          }),
+          ...(joined ? [] : [JoinStatus.command.SetLoadingCommand()]),
+          ReconnectRequestedEvent({ id, input, mode: joined ? 'reconnect' : 'retry' }),
+          ReconnectStartedEvent(id)
+        ]
       }
     })
 
-    const SendLikeMessageCommand = domain.command({
-      name: 'Room.SendLikeMessageCommand',
-      impl: ({ get }, messageId: string) => {
-        const self = get(SelfUserQuery())
-        const localMessage = get(messageListDomain.query.ItemQuery(messageId)) as NormalMessage
-
-        const likeMessage: LikeMessage = {
-          ...self,
-          id: messageId,
-          sendTime: Date.now(),
-          type: SendType.Like
-        }
-        const listMessage: NormalMessage = {
-          ...localMessage,
-          likeUsers: desert(localMessage.likeUsers, likeMessage, 'userId')
-        }
-        chatRoomExtern.sendMessage(likeMessage)
-        return [messageListDomain.command.UpdateItemCommand(listMessage), SendLikeMessageEvent(likeMessage)]
+    const SettleReconnectIntervalCommand = domain.command({
+      name: 'Room.SettleReconnectIntervalCommand',
+      impl: ({ get }, id: number) => {
+        const request = get(ReconnectRequestQuery())
+        if (request?.id !== id || request.intervalSettled) return null
+        return settleReconnectRequest({ ...request, intervalSettled: true })
       }
     })
 
-    const SendHateMessageCommand = domain.command({
-      name: 'Room.SendHateMessageCommand',
-      impl: ({ get }, messageId: string) => {
-        const self = get(SelfUserQuery())
-        const localMessage = get(messageListDomain.query.ItemQuery(messageId)) as NormalMessage
-
-        const hateMessage: HateMessage = {
-          ...self,
-          id: messageId,
-          sendTime: Date.now(),
-          type: SendType.Hate
-        }
-        const listMessage: NormalMessage = {
-          ...localMessage,
-          hateUsers: desert(localMessage.hateUsers, hateMessage, 'userId')
-        }
-        chatRoomExtern.sendMessage(hateMessage)
-        return [messageListDomain.command.UpdateItemCommand(listMessage), SendHateMessageEvent(hateMessage)]
-      }
-    })
-
-    const SendSyncUserMessageCommand = domain.command({
-      name: 'Room.SendSyncUserMessageCommand',
-      impl: ({ get }, peerId: string) => {
-        const self = get(SelfUserQuery())
-        const lastMessageTime = get(LastMessageTimeQuery())
-
-        const syncUserMessage: SyncUserMessage = {
-          ...self,
-          id: nanoid(),
-          peerId: chatRoomExtern.peerId,
-          sendTime: Date.now(),
-          lastMessageTime,
-          type: SendType.SyncUser
-        }
-
-        chatRoomExtern.sendMessage(syncUserMessage, peerId)
-        return [SendSyncUserMessageEvent(syncUserMessage)]
-      }
-    })
-
-    /**
-     * The maximum sync message is the historical records within 30 days, using the last message as the basis for judgment.
-     * The number of synced messages may not be all messages within 30 days; if new messages are generated before syncing, they will not be synced.
-     * Users A, B, C, D, and E: A and B are online, while C, D, and E are offline.
-     * 1. A and B chat, generating two messages: messageA and messageB.
-     * 2. A and B go offline.
-     * 3. C and D come online, generating two messages: messageC and messageD.
-     * 4. A and B come online, and C and D will push two messages, messageC and messageD, to A and B. However, A and B will not push messageA and messageB to C and D because C and D's latest message timestamps are earlier than A and B's.
-     * 5. E comes online, and A, B, C, and D will all push messages messageA, messageB, messageC, and messageD to E.
-     *
-     * Final results:
-     * A and B see 4 messages: messageC, messageD, messageA, and messageB.
-     * C and D see 2 messages: messageA and messageB.
-     * E sees 4 messages: messageA, messageB, messageC, and messageD.
-     *
-     * As shown above, C and D did not sync messages that were earlier than their own.
-     * On one hand, if we want to fully sync 30 days of messages, we must diff the timestamps of messages within 30 days and then insert them. The current implementation only does incremental additions, and messages will accumulate over time.
-     * For now, let's keep it this way and see if it's necessary to fully sync the data within 30 days later.
-     */
-    const SendSyncHistoryMessageCommand = domain.command({
-      name: 'Room.SendSyncHistoryMessageCommand',
-      impl: ({ get }, { peerId, lastMessageTime }: { peerId: string; lastMessageTime: number }) => {
-        const self = get(SelfUserQuery())
-
-        const historyMessages = get(messageListDomain.query.ListQuery()).filter((message) => {
-          return (
-            message.type === MessageType.Normal &&
-            message.sendTime > lastMessageTime &&
-            message.sendTime >= Date.now() - SYNC_HISTORY_MAX_DAYS * 24 * 60 * 60 * 1000
-          )
-        })
-
-        /**
-         * Message chunking to ensure that each message does not exceed WEB_RTC_MAX_MESSAGE_SIZE
-         * If the message itself exceeds the size limit, skip syncing that message directly.
-         */
-        const pushHistoryMessageList = historyMessages.reduce<SyncHistoryMessage[]>((acc, cur) => {
-          const pushHistoryMessage: SyncHistoryMessage = {
-            ...self,
-            id: nanoid(),
-            sendTime: Date.now(),
-            type: SendType.SyncHistory,
-            messages: [cur as NormalMessage]
-          }
-          const pushHistoryMessageByteSize = getTextByteSize(JSON.stringify(pushHistoryMessage))
-
-          if (pushHistoryMessageByteSize < WEB_RTC_MAX_MESSAGE_SIZE) {
-            if (acc.length) {
-              const mergedSize = getTextByteSize(JSON.stringify(acc[acc.length - 1])) + pushHistoryMessageByteSize
-              if (mergedSize < WEB_RTC_MAX_MESSAGE_SIZE) {
-                acc[acc.length - 1].messages.push(cur as NormalMessage)
-              } else {
-                acc.push(pushHistoryMessage)
-              }
-            } else {
-              acc.push(pushHistoryMessage)
-            }
-          }
-          return acc
-        }, [])
-
-        return pushHistoryMessageList.map((message) => {
-          chatRoomExtern.sendMessage(message, peerId)
-          return SendSyncHistoryMessageEvent(message)
-        })
-      }
-    })
-
-    const UpdateUserListCommand = domain.command({
-      name: 'Room.UpdateUserListCommand',
-      impl: ({ get }, action: { type: 'create' | 'delete'; user: Omit<RoomUser, 'peerIds'> & { peerId: string } }) => {
-        const userList = get(UserListState())
-        const existUser = userList.find((user) => user.userId === action.user.userId)
-        if (action.type === 'create') {
-          return [
-            UserListState().new(
-              upsert(
-                userList,
-                { ...action.user, peerIds: [...new Set(existUser?.peerIds || []), action.user.peerId] },
-                'userId'
-              )
-            )
-          ]
-        } else {
-          return [
-            UserListState().new(
-              upsert(
-                userList,
-                {
-                  ...action.user,
-                  peerIds: existUser?.peerIds?.filter((peerId) => peerId !== action.user.peerId) || []
-                },
-                'userId'
-              ).filter((user) => user.peerIds.length)
-            )
-          ]
-        }
-      }
-    })
-
-    const SendSyncHistoryMessageEvent = domain.event<SyncHistoryMessage>({
-      name: 'Room.SendSyncHistoryMessageEvent'
-    })
-
-    const SendSyncUserMessageEvent = domain.event<SyncUserMessage>({
-      name: 'Room.SendSyncUserMessageEvent'
-    })
-
-    const SendTextMessageEvent = domain.event<TextMessage>({
+    const SendTextMessageEvent = domain.event<ReturnType<typeof projectTextRecord>>({
       name: 'Room.SendTextMessageEvent'
     })
-
-    const SendLikeMessageEvent = domain.event<LikeMessage>({
-      name: 'Room.SendLikeMessageEvent'
-    })
-
-    const SendHateMessageEvent = domain.event<HateMessage>({
-      name: 'Room.SendHateMessageEvent'
-    })
-
-    const JoinRoomEvent = domain.event<string>({
-      name: 'Room.JoinRoomEvent'
-    })
-
-    const LeaveRoomEvent = domain.event<string>({
-      name: 'Room.LeaveRoomEvent'
-    })
-
-    const OnMessageEvent = domain.event<RoomMessage>({
-      name: 'Room.OnMessageEvent'
-    })
-
-    const OnTextMessageEvent = domain.event<TextMessage>({
+    const OnTextMessageEvent = domain.event<ReturnType<typeof projectTextRecord>>({
       name: 'Room.OnTextMessageEvent'
     })
+    const SelfJoinRoomEvent = domain.event({ name: 'Room.SelfJoinRoomEvent' })
+    const OnErrorEvent = domain.event<Error>({ name: 'Room.OnErrorEvent' })
 
-    const OnSyncUserMessageEvent = domain.event<SyncUserMessage>({
-      name: 'Room.OnSyncUserMessageEvent'
+    const CompleteReconnectOperationCommand = domain.command({
+      name: 'Room.CompleteReconnectOperationCommand',
+      impl: ({ get }, result: { id: number; error?: Error }) => {
+        const request = get(ReconnectRequestQuery())
+        if (request?.id !== result.id || request.outcome !== null) return null
+        return settleReconnectRequest({ ...request, outcome: result.error ? { error: result.error } : {} })
+      }
     })
 
-    const OnSyncHistoryMessageEvent = domain.event<SyncHistoryMessage>({
-      name: 'Room.OnSyncHistoryMessageEvent'
+    const RetainJoinInputCommand = domain.command({
+      name: 'Room.RetainJoinInputCommand',
+      impl: (_, input: JoinRoomInput) => JoinInputState().new(input)
     })
 
-    const OnLikeMessageEvent = domain.event<LikeMessage>({
-      name: 'Room.OnLikeMessageEvent'
+    const FailJoinCommand = domain.command({
+      name: 'Room.FailJoinCommand',
+      impl: () => JoinStatus.command.SetInitialCommand()
     })
 
-    const OnHateMessageEvent = domain.event<HateMessage>({
-      name: 'Room.OnHateMessageEvent'
+    const CompleteJoinCommand = domain.command({
+      name: 'Room.CompleteJoinCommand',
+      impl: (_, input: JoinRoomInput) => [
+        RetainJoinInputCommand(input),
+        messageListDomain.command.ReloadCommand(),
+        JoinStatus.command.SetFinishedCommand(),
+        SelfJoinRoomEvent()
+      ]
     })
 
-    const OnJoinRoomEvent = domain.event<string>({
-      name: 'Room.OnJoinRoomEvent'
+    const CompleteRetryOperationCommand = domain.command({
+      name: 'Room.CompleteRetryOperationCommand',
+      impl: ({ get }, result: { id: number; input: JoinRoomInput; error?: Error; cancelled?: boolean }) => {
+        const request = get(ReconnectRequestQuery())
+        if (request?.id !== result.id || request.outcome !== null) return null
+        return [
+          result.cancelled
+            ? JoinStatus.command.SetInitialCommand()
+            : result.error
+              ? [FailJoinCommand(), OnErrorEvent(result.error)]
+              : CompleteJoinCommand(result.input),
+          CompleteReconnectOperationCommand({ id: result.id, error: result.error })
+        ]
+      }
     })
 
-    const SelfJoinRoomEvent = domain.event<string>({
-      name: 'Room.SelfJoinRoomEvent'
+    const CompleteConnectionOperationCommand = domain.command({
+      name: 'Room.CompleteConnectionOperationCommand',
+      impl: (
+        { get },
+        result: ConnectionOperation & {
+          error?: Error
+          cancelled?: boolean
+        }
+      ) => {
+        if (get(ConnectionRequestState())?.id !== result.id) return null
+        const finished = ConnectionRequestState().new(null)
+        if (result.cancelled) {
+          return result.mode === 'join' ? [JoinStatus.command.SetInitialCommand(), finished] : finished
+        }
+        if (result.error) {
+          return result.mode === 'join'
+            ? [
+                FailJoinCommand(),
+                finished,
+                ReconnectFinishedEvent({ id: result.id, error: result.error }),
+                OnErrorEvent(result.error)
+              ]
+            : [finished, ReconnectFinishedEvent({ id: result.id, error: result.error }), OnErrorEvent(result.error)]
+        }
+        return [
+          result.mode === 'join' ? CompleteJoinCommand(result.input) : RetainJoinInputCommand(result.input),
+          finished
+        ]
+      }
     })
 
-    const OnLeaveRoomEvent = domain.event<string>({
-      name: 'Room.OnLeaveRoomEvent'
+    const ApplyLiveMessageCommand = domain.command({
+      name: 'Room.ApplyLiveMessageCommand',
+      impl: ({ get }, message: ChatMessage) => {
+        const reload = messageListDomain.command.ReloadCommand()
+        if (message.type !== MESSAGE_TYPE.TEXT) return reload
+        const user = get(SessionsState()).find((session) => session.user.id === message.userId)?.user
+        if (!user) return reload
+        const record: TextMessageRecord = {
+          type: MESSAGE_RECORD_TYPE.CHAT_MESSAGE,
+          id: message.id,
+          message,
+          user,
+          receivedAt: Date.now()
+        }
+        return [reload, OnTextMessageEvent(projectTextRecord(record))]
+      }
     })
 
-    const SelfLeaveRoomEvent = domain.event<string>({
-      name: 'Room.SelfLeaveRoomEvent'
-    })
-
-    const OnErrorEvent = domain.event<Error>({
-      name: 'Room.OnErrorEvent'
+    const PersistNoticeCommand = domain.command({
+      name: 'Room.PersistNoticeCommand',
+      impl: (_, payload: { type: 'join' | 'leave'; session: ChatSession }) =>
+        messageListDomain.command.PersistRecordCommand(noticeRecord(payload.type, payload.session))
     })
 
     domain.effect({
-      name: 'Room.OnJoinRoomEffect',
-      impl: () => {
-        const onJoinRoom$ = fromEventPattern<string>(chatRoomExtern.onJoinRoom).pipe(
-          mergeMap((peerId) => {
-            // console.log('onJoinRoom', peerId)
-            if (chatRoomExtern.peerId === peerId) {
-              return [OnJoinRoomEvent(peerId)]
-            } else {
-              return [SendSyncUserMessageCommand(peerId), OnJoinRoomEvent(peerId)]
+      name: 'Room.ConnectionEffect',
+      impl: ({ fromEvent, get }) =>
+        fromEvent(ConnectionRequestedEvent).pipe(
+          mergeMap(async (operation) => {
+            try {
+              await chatRoom.joinRoom(operation.input)
+              return CompleteConnectionOperationCommand(operation)
+            } catch (error) {
+              // Superseded by a newer request, or cut off: finish silently.
+              const cancelled = get(ConnectionRequestState())?.id !== operation.id || isCancelled(error)
+              if (!cancelled && operation.mode === 'automatic') {
+                return AutomaticJoinFailedEvent({ ...operation, attempt: operation.attempt ?? 1 })
+              }
+              return CompleteConnectionOperationCommand({
+                ...operation,
+                ...(cancelled ? { cancelled: true } : { error: normalizeError(error) })
+              })
             }
           })
         )
-        return onJoinRoom$
-      }
+    })
+
+    // A host that just restarted may need a moment before it accepts joins; one failed attempt must
+    // not leave the page stuck on "connecting" forever.
+    domain.effect({
+      name: 'Room.AutomaticJoinRetryEffect',
+      impl: ({ fromEvent }) =>
+        fromEvent(AutomaticJoinFailedEvent).pipe(
+          mergeMap((operation) =>
+            timer(AUTOMATIC_JOIN_RETRY_MS).pipe(
+              map(() => {
+                const attempt = operation.attempt ?? 1
+                return attempt >= AUTOMATIC_JOIN_ATTEMPTS
+                  ? CompleteConnectionOperationCommand({
+                      ...operation,
+                      error: new Error('Could not rejoin after the runtime restarted')
+                    })
+                  : StartConnectionCommand({ input: operation.input, mode: 'automatic', attempt: attempt + 1 })
+              })
+            )
+          )
+        )
+    })
+
+    domain.effect({
+      name: 'Room.HostRecoveryEffect',
+      impl: ({ fromEvent, get }) =>
+        fromEvent(readinessDomain.event.StateChangedEvent).pipe(
+          filter((state) => state === 'ready'),
+          map(() => {
+            // Recover whenever a join was ever attempted for this site, even if the last attempt
+            // failed: a restarted host must not leave the page sitting unjoined.
+            const input = get(JoinInputState())
+            if (!input) return null
+            return StartConnectionCommand({ input, mode: 'automatic' })
+          })
+        )
+    })
+
+    domain.effect({
+      name: 'Room.RefreshIdentityEffect',
+      impl: ({ fromEvent, get }) =>
+        fromEvent(userInfoDomain.event.UpdateUserInfoEvent).pipe(
+          filter((user): user is NonNullable<typeof user> => Boolean(user) && get(JoinIsFinishedQuery())),
+          map((user) => {
+            const wireUser: ChatUser = { id: user.id, name: user.name, avatar: user.avatar }
+            return StartConnectionCommand({ input: { user: wireUser, site: getSiteMeta() }, mode: 'automatic' })
+          })
+        )
+    })
+
+    domain.effect({
+      name: 'Room.SendTextEffect',
+      impl: ({ fromEvent, get }) =>
+        fromEvent(SendTextRequestedEvent).pipe(
+          // Local projection must not wait for room readiness, connection/reconnect loading, or
+          // transport/persistence: a protocol-valid local text is accepted and displayed here;
+          // the physical send continues as background work (Wire queues it when the room is not
+          // yet trusted) and never gates or rolls back this local display.
+          concatMap(async (command) => {
+            const user = get(userInfoDomain.query.UserInfoQuery())
+            if (!user) return OnErrorEvent(new Error('User identity is unavailable'))
+            try {
+              const message = await chatRoom.sendMessage({ type: 'text', ...command })
+              const record: TextMessageRecord = {
+                type: MESSAGE_RECORD_TYPE.CHAT_MESSAGE,
+                id: message.id,
+                message,
+                user,
+                receivedAt: Date.now()
+              }
+              return [messageInputDomain.command.ClearCommand(), SendTextMessageEvent(projectTextRecord(record))]
+            } catch (error) {
+              // A send is silent cancellation only when its own exact token was cancelled by final
+              // release; otherwise the owning invocation settles it as a real failure.
+              if (isCancelled(error)) return null
+              // The frame kept its place in the input, so the screen already says what happened; the
+              // transport's own error stays intact for whoever reads the console.
+              console.warn('[webchat] a message could not be sent:', error)
+              return null
+            }
+          })
+        )
+    })
+
+    domain.effect({
+      name: 'Room.SendReactionEffect',
+      impl: ({ fromEvent, fromQuery, get }) =>
+        fromEvent(SendReactionRequestedEvent).pipe(
+          concatMap(({ messageId, reaction }) =>
+            fromQuery(SendIsReadyQuery()).pipe(
+              startWith(get(SendIsReadyQuery())),
+              filter(Boolean),
+              take(1),
+              concatMap(async () => {
+                const message = get(messageListDomain.query.ItemQuery(messageId))
+                const selfId = get(userInfoDomain.query.UserInfoQuery())?.id
+                if (!message || message.type !== MESSAGE_TYPE.TEXT || !selfId) return null
+                const users = reaction === REACTION_TYPE.LIKE ? message.reactions.likes : message.reactions.hates
+                const command: SendReactionInput = {
+                  type: 'reaction',
+                  targetId: messageId,
+                  reaction,
+                  active: !users.some((user) => user.id === selfId)
+                }
+                try {
+                  await chatRoom.sendMessage(command)
+                  return null
+                } catch (error) {
+                  // A send is silent cancellation only when its own exact token was cancelled by final
+                  // release; otherwise the owning invocation settles it as a real failure.
+                  if (isCancelled(error)) return null
+                  console.warn('[webchat] a reaction could not be sent:', error)
+                  return null
+                }
+              })
+            )
+          )
+        )
+    })
+
+    domain.effect({
+      name: 'Room.ReconnectEffect',
+      impl: ({ fromEvent }) =>
+        fromEvent(ReconnectRequestedEvent).pipe(
+          concatMap(async ({ id, input, mode }) => {
+            try {
+              if (mode === 'reconnect') await chatRoom.leaveRoom()
+              await chatRoom.joinRoom(input)
+              return mode === 'retry'
+                ? CompleteRetryOperationCommand({ id, input })
+                : CompleteReconnectOperationCommand({ id })
+            } catch (error) {
+              if (isCancelled(error)) {
+                return mode === 'retry'
+                  ? CompleteRetryOperationCommand({ id, input, cancelled: true })
+                  : CompleteReconnectOperationCommand({ id })
+              }
+              const normalizedError = normalizeError(error)
+              return mode === 'retry'
+                ? CompleteRetryOperationCommand({ id, input, error: normalizedError })
+                : CompleteReconnectOperationCommand({ id, error: normalizedError })
+            }
+          })
+        )
+    })
+
+    domain.effect({
+      name: 'Room.ReconnectIntervalEffect',
+      impl: ({ fromEvent }) =>
+        fromEvent(ReconnectStartedEvent).pipe(
+          mergeMap((id) => timer(RECONNECT_FEEDBACK_MINIMUM_MS).pipe(map(() => SettleReconnectIntervalCommand(id))))
+        )
     })
 
     domain.effect({
       name: 'Room.OnMessageEffect',
-      impl: () => {
-        const onMessage$ = fromEventPattern<RoomMessage>(chatRoomExtern.onMessage).pipe(
-          mergeMap((message) => {
-            // Filter out messages that do not conform to the format
-            if (!checkMessageFormat(message)) {
-              console.warn('Invalid message format', message)
-              return EMPTY
-            }
-
-            const messageEvent$ = of(OnMessageEvent(message))
-
-            // Emit specific message type events
-            const specificEvent$ = (() => {
-              switch (message.type) {
-                case SendType.Text:
-                  return of(OnTextMessageEvent(message))
-                case SendType.SyncUser:
-                  return of(OnSyncUserMessageEvent(message))
-                case SendType.SyncHistory:
-                  return of(OnSyncHistoryMessageEvent(message))
-                case SendType.Like:
-                  return of(OnLikeMessageEvent(message))
-                case SendType.Hate:
-                  return of(OnHateMessageEvent(message))
-                default:
-                  console.warn('Unsupported message type', message)
-                  return EMPTY
-              }
-            })()
-
-            return merge(messageEvent$, specificEvent$)
-          })
+      impl: () =>
+        fromEventPattern<ChatMessage>(chatRoom.onMessage.bind(chatRoom), (_handler, dispose) => dispose()).pipe(
+          map(ApplyLiveMessageCommand)
         )
-        return onMessage$
-      }
     })
 
     domain.effect({
-      name: 'Room.OnTextMessageEffect',
-      impl: ({ fromEvent }) => {
-        return fromEvent(OnTextMessageEvent).pipe(
-          map((message) => {
-            return messageListDomain.command.CreateItemCommand({
-              ...message,
-              type: MessageType.Normal,
-              receiveTime: Date.now(),
-              likeUsers: [],
-              hateUsers: []
-            })
-          })
-        )
-      }
+      name: 'Room.OnSessionsEffect',
+      impl: () =>
+        fromEventPattern<readonly ChatSession[]>(chatRoom.onSessions.bind(chatRoom), (_handler, dispose) =>
+          dispose()
+        ).pipe(map(ApplySessionsCommand))
     })
 
     domain.effect({
-      name: 'Room.OnSyncUserMessageEffect',
-      impl: ({ get, fromEvent }) => {
-        return fromEvent(OnSyncUserMessageEvent).pipe(
-          mergeMap((message) => {
-            const selfUser = get(SelfUserQuery())
-
-            // If a new user joins after the current user has entered the room, a join log message needs to be created.
-            const existUser = get(UserListQuery()).find((user) => user.userId === message.userId)
-            const isNewJoinUser = !existUser && message.joinTime > selfUser.joinTime
-
-            const lastMessageTime = get(LastMessageTimeQuery())
-            const needSyncHistory = lastMessageTime > message.lastMessageTime
-
-            return of(
-              UpdateUserListCommand({ type: 'create', user: message }),
-              isNewJoinUser
-                ? HandleJoinLeaveMessageCommand({
-                    userId: message.userId,
-                    username: message.username,
-                    userAvatar: message.userAvatar,
-                    messageType: 'join'
-                  })
-                : null,
-              needSyncHistory
-                ? SendSyncHistoryMessageCommand({
-                    peerId: message.peerId,
-                    lastMessageTime: message.lastMessageTime
-                  })
-                : null
-            )
-          })
+      name: 'Room.OnJoinEffect',
+      impl: () =>
+        fromEventPattern<ChatSession>(chatRoom.onJoinRoom.bind(chatRoom), (_handler, dispose) => dispose()).pipe(
+          map((session) => PersistNoticeCommand({ type: 'join', session }))
         )
-      }
     })
 
     domain.effect({
-      name: 'Room.OnSyncHistoryMessageEffect',
-      impl: ({ fromEvent }) => {
-        return fromEvent(OnSyncHistoryMessageEvent).pipe(
-          bufferTime(300), // Collect messages within 300ms time window
-          filter((messages) => messages.length > 0),
-          mergeMap((syncMessages) => {
-            // Merge all messages from multiple sync events
-            const allMessages = syncMessages.flatMap((syncMsg) => syncMsg.messages)
-
-            // Deduplicate messages by id, keep the latest one
-            const uniqueMessages = [
-              ...allMessages.reduce((map, msg) => map.set(msg.id, msg), new Map<string, NormalMessage>()).values()
-            ]
-
-            // Return batched upsert commands
-            return of(...uniqueMessages.map((message) => messageListDomain.command.UpsertItemCommand(message)))
-          })
+      name: 'Room.OnLeaveEffect',
+      impl: () =>
+        fromEventPattern<ChatSession>(chatRoom.onLeaveRoom.bind(chatRoom), (_handler, dispose) => dispose()).pipe(
+          map((session) => PersistNoticeCommand({ type: 'leave', session }))
         )
-      }
-    })
-
-    domain.effect({
-      name: 'Room.OnLikeMessageEffect',
-      impl: ({ get, fromEvent }) => {
-        return fromEvent(OnLikeMessageEvent).pipe(
-          mergeMap((message) => {
-            if (!get(messageListDomain.query.HasItemQuery(message.id))) {
-              return EMPTY
-            }
-            const _message = get(messageListDomain.query.ItemQuery(message.id)) as NormalMessage
-            return of(
-              messageListDomain.command.UpdateItemCommand({
-                ..._message,
-                receiveTime: Date.now(),
-                likeUsers: desert(
-                  _message.likeUsers,
-                  {
-                    userId: message.userId,
-                    username: message.username,
-                    userAvatar: message.userAvatar
-                  },
-                  'userId'
-                )
-              })
-            )
-          })
-        )
-      }
-    })
-
-    domain.effect({
-      name: 'Room.OnHateMessageEffect',
-      impl: ({ get, fromEvent }) => {
-        return fromEvent(OnHateMessageEvent).pipe(
-          mergeMap((message) => {
-            if (!get(messageListDomain.query.HasItemQuery(message.id))) {
-              return EMPTY
-            }
-            const _message = get(messageListDomain.query.ItemQuery(message.id)) as NormalMessage
-            return of(
-              messageListDomain.command.UpdateItemCommand({
-                ..._message,
-                receiveTime: Date.now(),
-                hateUsers: desert(
-                  _message.hateUsers,
-                  {
-                    userId: message.userId,
-                    username: message.username,
-                    userAvatar: message.userAvatar
-                  },
-                  'userId'
-                )
-              })
-            )
-          })
-        )
-      }
-    })
-
-    domain.effect({
-      name: 'Room.OnLeaveRoomEffect',
-      impl: ({ get }) => {
-        const onLeaveRoom$ = fromEventPattern<string>(chatRoomExtern.onLeaveRoom).pipe(
-          map((peerId) => {
-            if (get(JoinStatusModule.query.IsInitialQuery())) {
-              return null
-            }
-            // console.log('onLeaveRoom', peerId)
-
-            const existUser = get(UserListQuery()).find((user) => user.peerIds.includes(peerId))
-
-            if (existUser) {
-              return [
-                UpdateUserListCommand({ type: 'delete', user: { ...existUser, peerId } }),
-                existUser.peerIds.length === 1
-                  ? HandleJoinLeaveMessageCommand({
-                      userId: existUser.userId,
-                      username: existUser.username,
-                      userAvatar: existUser.userAvatar,
-                      messageType: 'leave'
-                    })
-                  : null,
-                OnLeaveRoomEvent(peerId)
-              ]
-            } else {
-              return [OnLeaveRoomEvent(peerId)]
-            }
-          })
-        )
-        return onLeaveRoom$
-      }
     })
 
     domain.effect({
       name: 'Room.OnErrorEffect',
-      impl: () => {
-        const onRoomError$ = fromEventPattern<Error>(chatRoomExtern.onError).pipe(
-          map((error) => {
-            console.error(error)
-            return OnErrorEvent(error)
-          })
+      impl: () =>
+        fromEventPattern<Error>(chatRoom.onError.bind(chatRoom), (_handler, dispose) => dispose()).pipe(
+          map(OnErrorEvent)
         )
-        return onRoomError$
-      }
     })
 
     return {
       query: {
-        PeerIdQuery,
         UserListQuery,
-        JoinIsFinishedQuery
+        JoinIsFinishedQuery,
+        CanSubmitTextQuery,
+        ReconnectRequestQuery,
+        ReconnectIsLoadingQuery,
+        ConnectionOperationIsLoadingQuery,
+        ConnectionIsLoadingQuery,
+        ReconnectAvailableQuery
       },
       command: {
         JoinRoomCommand,
-        LeaveRoomCommand,
         SendTextMessageCommand,
-        SendLikeMessageCommand,
-        SendHateMessageCommand,
-        SendSyncUserMessageCommand,
-        SendSyncHistoryMessageCommand
+        SendReactionCommand,
+        ReconnectCommand,
+        SettleReconnectIntervalCommand
       },
       event: {
         SendTextMessageEvent,
-        SendLikeMessageEvent,
-        SendHateMessageEvent,
-        SendSyncUserMessageEvent,
-        SendSyncHistoryMessageEvent,
-        JoinRoomEvent,
-        SelfJoinRoomEvent,
-        LeaveRoomEvent,
-        SelfLeaveRoomEvent,
-        OnMessageEvent,
         OnTextMessageEvent,
-        OnJoinRoomEvent,
-        OnLeaveRoomEvent,
+        SelfJoinRoomEvent,
+        ReconnectStartedEvent,
+        ReconnectFinishedEvent,
         OnErrorEvent
       }
     }

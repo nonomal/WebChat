@@ -1,8 +1,8 @@
 import { Remesh } from 'remesh'
-import type { TextMessage } from '@/domain/ChatRoom'
+import type { ProjectedTextMessage } from '@/domain/Message'
 
 export interface Notification {
-  push: (message: TextMessage) => Promise<string>
+  push: (message: ProjectedTextMessage) => Promise<string | void>
 }
 
 export const NotificationExtern = Remesh.extern<Notification>({

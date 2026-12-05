@@ -1,69 +1,33 @@
-import { EVENT } from '@/constants/event'
-import { messenger } from '@/messenger'
 import { browser, defineBackground } from '#imports'
-import type { Browser } from 'wxt/browser'
+import { ProvideAdapter } from '@/service/adapter/runtime'
+import { AppAction } from '@/service/AppAction'
+import { defineAppActionProxy, defineNotificationProxy } from '@/service/Contract'
+import { Notification } from '@/service/Notification'
+import { ensureOffscreen, registerEnsureHost } from '@/runtime/ensureHost'
+import { registerActionClick } from '@/app/background/ActionRegistration'
+import { registerBrowserSyncStoragePreparation } from '@/service/StoragePreparation'
 
 export default defineBackground({
   type: 'module',
   main() {
-    browser.action.onClicked.addListener(() => {
-      browser.runtime.openOptionsPage()
-    })
+    registerBrowserSyncStoragePreparation()
 
-    const historyNotificationTabs = new Map<string, Browser.tabs.Tab>()
-    messenger.onMessage(EVENT.OPTIONS_PAGE_OPEN, () => {
-      browser.runtime.openOptionsPage()
-    })
+    const [provideNotification] = defineNotificationProxy(() => new Notification(), browser.runtime.id)
+    const [provideAppAction] = defineAppActionProxy(() => new AppAction(), browser.runtime.id)
 
-    messenger.onMessage(EVENT.NOTIFICATION_PUSH, async ({ data: message, sender }) => {
-      // Check if there is an active tab on the same site
-      const tabs = await browser.tabs.query({ active: true })
-      const hasActiveSomeSiteTab = tabs.some((tab) => {
-        return new URL(tab.url!).origin === new URL(sender.tab!.url!).origin
-      })
+    provideNotification(new ProvideAdapter())
 
-      if (hasActiveSomeSiteTab) return
+    const appAction = provideAppAction(new ProvideAdapter())
 
-      browser.notifications.create(message.id, {
-        type: 'basic',
-        iconUrl: message.userAvatar,
-        title: message.username,
-        message: message.body,
-        contextMessage: sender.tab!.url!
-      })
-      historyNotificationTabs.set(message.id, sender.tab! as Browser.tabs.Tab)
-    })
-    messenger.onMessage(EVENT.NOTIFICATION_CLEAR, async ({ data: id }) => {
-      browser.notifications.clear(id)
-    })
+    if (import.meta.env.FIREFOX) {
+      // Firefox's background is a document, so it hosts the Runtime itself. Loaded on demand so
+      // the Chromium service worker never carries the Runtime or WebRTC code.
+      const host = import('@/runtime/host').then(({ startHost }) => void startHost())
+      registerEnsureHost(() => host)
+    } else {
+      registerEnsureHost(ensureOffscreen)
+    }
 
-    browser.notifications.onButtonClicked.addListener(async (id) => {
-      const fromTab = historyNotificationTabs.get(id)
-      if (fromTab?.id) {
-        try {
-          const tab = await browser.tabs.get(fromTab.id)
-          browser.tabs.update(tab.id!, { active: true, highlighted: true })
-          browser.windows.update(tab.windowId!, { focused: true })
-        } catch {
-          browser.tabs.create({ url: fromTab.url })
-        }
-      }
-    })
-
-    browser.notifications.onClicked.addListener(async (id) => {
-      const fromTab = historyNotificationTabs.get(id)
-      if (fromTab?.id) {
-        try {
-          const tab = await browser.tabs.get(fromTab.id)
-          browser.tabs.update(tab.id!, { active: true })
-        } catch {
-          browser.tabs.create({ url: fromTab.url })
-        }
-      }
-    })
-
-    browser.notifications.onClosed.addListener(async (id) => {
-      historyNotificationTabs.delete(id)
-    })
+    registerActionClick(browser, () => appAction.openOptionsPage())
   }
 })

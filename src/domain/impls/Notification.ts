@@ -1,13 +1,11 @@
-import { NotificationExtern } from '@/domain/externs/Notification'
-import type { TextMessage } from '@/domain/ChatRoom'
-import { EVENT } from '@/constants/event'
-import { messenger } from '@/messenger'
+import { browser } from '#imports'
+import { NotificationExtern, type Notification } from '@/domain/externs/Notification'
+import { InjectAdapter } from '@/service/adapter/runtime'
+import { defineNotificationProxy } from '@/service/Contract'
 
-class Notification {
-  async push(message: TextMessage) {
-    await messenger.sendMessage(EVENT.NOTIFICATION_PUSH, message)
-    return message.id
-  }
-}
+// SAFETY: the proxy factory placeholder is replaced by the injected Notification implementation.
+const [, injectNotification] = defineNotificationProxy(() => ({}) as Notification, browser.runtime.id)
 
-export const NotificationImpl = NotificationExtern.impl(new Notification())
+const notification = injectNotification(new InjectAdapter())
+
+export const NotificationImpl = NotificationExtern.impl(notification)

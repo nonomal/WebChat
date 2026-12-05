@@ -29,9 +29,10 @@ const getCursorPosition = (target: HTMLInputElement | HTMLTextAreaElement) => {
 
         const copyStyle = getComputedStyle(target)
 
-        for (const key of copyStyle) {
+        // SAFETY: Array.from yields exactly the own enumerable keys of the CSSStyleDeclaration.
+        Array.from(copyStyle).forEach((key) =>
           Reflect.set(copyInput.style, key, copyStyle[key as keyof CSSStyleDeclaration])
-        }
+        )
 
         if (target.tagName === 'INPUT') {
           copyInput.style.lineHeight = copyStyle.height

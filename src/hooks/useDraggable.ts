@@ -1,103 +1,73 @@
 import { clamp, isInRange } from '@/utils'
-import { startTransition, useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 
-export interface DargOptions {
-  initX: number
-  initY: number
+export interface DragOptions {
+  x: number
+  y: number
   maxX: number
   minX: number
   maxY: number
   minY: number
-  reverse?: boolean // If true, position is calculated from bottom-right corner
+  onChange?: (position: { x: number; y: number }) => void
 }
 
-const useDraggable = (options: DargOptions) => {
-  const { initX, initY, maxX = 0, minX = 0, maxY = 0, minY = 0, reverse = false } = options
-
+const useDraggable = ({ x, y, maxX, minX, maxY, minY, onChange }: DragOptions) => {
   const mousePosition = useRef({ x: 0, y: 0 })
-
-  // Convert to internal coordinates if reverse mode
-  const toInternal = (x: number, y: number) => {
-    if (!reverse) return { x, y }
-    return {
-      x: window.innerWidth - x,
-      y: window.innerHeight - y
-    }
-  }
-
-  // Convert from internal coordinates if reverse mode
-  const fromInternal = (x: number, y: number) => {
-    if (!reverse) return { x, y }
-    return {
-      x: window.innerWidth - x,
-      y: window.innerHeight - y
-    }
-  }
-
-  const internalInit = toInternal(initX, initY)
-  const positionRef = useRef({ x: clamp(internalInit.x, minX, maxX), y: clamp(internalInit.y, minY, maxY) })
-  const [position, setPosition] = useState(() => fromInternal(positionRef.current.x, positionRef.current.y))
-
+  const position = { x: clamp(x, minX, maxX), y: clamp(y, minY, maxY) }
+  const positionRef = useRef(position)
+  const onChangeRef = useRef(onChange)
+  // Keep the refs aligned with the latest props after commit; handlers only read them post-commit.
   useEffect(() => {
-    const internal = toInternal(initX, initY)
-    const newPosition = { x: clamp(internal.x, minX, maxX), y: clamp(internal.y, minY, maxY) }
-    if (JSON.stringify(newPosition) !== JSON.stringify(positionRef.current)) {
-      startTransition(() => {
-        positionRef.current = newPosition
-        setPosition(fromInternal(newPosition.x, newPosition.y))
-      })
-    }
-  }, [initX, initY, maxX, minX, maxY, minY, reverse])
+    positionRef.current = position
+    onChangeRef.current = onChange
+  })
 
   const isMove = useRef(false)
+  const rafRef = useRef<number | null>(null)
+  const latestMousePosition = useRef({ x: 0, y: 0 })
 
   const handleMove = useCallback(
-    (e: MouseEvent) => {
-      if (isMove.current) {
-        const { clientX, clientY } = e
-        const prev = positionRef.current
+    (event: MouseEvent) => {
+      if (!isMove.current) return
+      latestMousePosition.current = { x: event.clientX, y: event.clientY }
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null
+        const previous = positionRef.current
         const delta = {
-          x: prev.x + clientX - mousePosition.current.x,
-          y: prev.y + clientY - mousePosition.current.y
+          x: previous.x + latestMousePosition.current.x - mousePosition.current.x,
+          y: previous.y + latestMousePosition.current.y - mousePosition.current.y
         }
 
-        const hasChanged = delta.x !== prev.x || delta.y !== prev.y
+        if (isInRange(delta.x, minX, maxX)) mousePosition.current.x = latestMousePosition.current.x
+        if (isInRange(delta.y, minY, maxY)) mousePosition.current.y = latestMousePosition.current.y
 
-        if (isInRange(delta.x, minX, maxX)) {
-          mousePosition.current.x = clientX
-        }
-        if (isInRange(delta.y, minY, maxY)) {
-          mousePosition.current.y = clientY
-        }
-        if (hasChanged) {
-          const x = clamp(delta.x, minX, maxX)
-          const y = clamp(delta.y, minY, maxY)
-          startTransition(() => {
-            positionRef.current = { x, y }
-            setPosition(fromInternal(x, y))
-          })
-        }
-      }
+        const next = { x: clamp(delta.x, minX, maxX), y: clamp(delta.y, minY, maxY) }
+        if (next.x === previous.x && next.y === previous.y) return
+        positionRef.current = next
+        onChangeRef.current?.(next)
+      })
     },
-    [minX, maxX, minY, maxY, reverse]
+    [minX, maxX, minY, maxY]
   )
 
   const handleEnd = useCallback(() => {
     isMove.current = false
     document.documentElement.style.cursor = ''
     document.documentElement.style.userSelect = ''
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+    rafRef.current = null
   }, [])
 
-  const handleStart = useCallback((e: MouseEvent) => {
-    const { clientX, clientY } = e
-    mousePosition.current = { x: clientX, y: clientY }
+  const handleStart = useCallback((event: MouseEvent) => {
+    mousePosition.current = { x: event.clientX, y: event.clientY }
     isMove.current = true
     document.documentElement.style.userSelect = 'none'
     document.documentElement.style.cursor = 'grab'
   }, [])
 
   const handleRef = useRef<HTMLElement | null>(null)
-
   const setRef = useCallback(
     (node: HTMLElement | null) => {
       if (handleRef.current) {

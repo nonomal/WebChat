@@ -30,7 +30,19 @@ export const assembleURL = (url: string, params: Record<string, string>) => {
  *
  * reference: https://github.com/axios/axios/blob/v1.x/lib/core/buildFullPath.js
  */
-export const buildFullURL = (baseURL: string = '', pathURL: string = '', params: Record<string, any> = {}) => {
+export const buildFullURL = (baseURL: string = '', pathURL: string = '', params: Record<string, string> = {}) => {
   const url = cleanURL(isAbsoluteURL(pathURL) ? pathURL : `${baseURL}/${pathURL}`)
   return assembleURL(url, params)
 }
+
+/** Dangerous schemes, and any data URL that is not media. */
+const UNSAFE_URL =
+  /^(javascript|vbscript|file|about|blob|filesystem|chrome|chrome-extension|moz-extension):|^data:(?!(?:image|video|audio)\/)/i
+/** Browsers drop these before parsing a scheme, so the check has to see what they see. */
+// oxlint-disable-next-line no-control-regex -- the control characters are the thing being removed
+const IGNORED_IN_URL = /[\u0000-\u0020\u007f]+/g
+
+/** The URL when it is safe to put in an attribute, otherwise an empty string. */
+export const safeUrl = (url: string): string =>
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- this also guards untrusted callers
+  typeof url === 'string' && !UNSAFE_URL.test(url.replace(IGNORED_IN_URL, '')) ? url : ''
